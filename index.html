@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Gesture Recognition - Browser (MediaPipe Hands)</title>
+  <style>
+    :root {
+      --width: 1600px;
+      --height: 900px;
+    }
+    body {
+      margin: 0;
+      background: #111;
+      color: #eee;
+      font-family: Inter, Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 12px;
+    }
+    .stage {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+    .panel {
+      position: relative;
+      width: calc(var(--width) / 2);
+      max-width: 100%;
+      height: calc(var(--height) / 2);
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.6);
+    }
+    video#input_video {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* mirror */
+    }
+    canvas#overlay {
+      position: absolute;
+      left: 0; top: 0;
+      width: 100%; height: 100%;
+      pointer-events: none;
+    }
+    canvas#gesture_display {
+      width: 100%;
+      height: 100%;
+      display: block;
+      background: #222;
+    }
+    .controls {
+      width: calc(var(--width) / 2);
+      max-width: 100%;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .info {
+      font-size: 14px;
+    }
+    .small {
+      font-size: 12px;
+      color: #ccc;
+    }
+    button {
+      background: #1e88e5;
+      color: white;
+      border: none;
+      padding: 8px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <h2>Gesture Recognition — Browser (MediaPipe Hands)</h2>
+
+  <div class="stage">
+    <div class="panel">
+      <video id="input_video" autoplay muted playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="panel">g
+      <canvas id="gesture_display"></canvas>
+    </div>
+  </div>
+
+  <div class="controls">
+    <div class="info">
+      <div><b>Status:</b> <span id="status">Initializing...</span></div>
+      <div class="small">Deteksi: finger-in-mouth (zona) dan pointing gesture — smoothing aktif</div>
+    </div>
+    <div>
+      <button id="btn-start">Start</button>
+      <button id="btn-stop" disabled>Stop</button>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+  <script>
+  (function () {
+    const WINDOW_WIDTH = 1280;
+    const WINDOW_HEIGHT = 720;
+    const VIDEO_WIDTH = 960;   // video element logical size
+    const VIDEO_HEIGHT = 540;
+    const HISTORY_SIZE = 8;
+    const MIN_HOLD_FRAMES = 10;
+
+    const ZONE = { x1: 0.35, y1: 0.15, x2: 0.65, y2: 0.5 };
+
+    const videoElement = document.getElementById('input_video');
+    const overlay = document.getElementById('overlay');
+    const gcanvas = document.getElementById('gesture_display');
+    const statusEl = document.getElementById('status');
+    const btnStart = document.getElementById('btn-start');
+    const btnStop  = document.getElementById('btn-stop');
+
+    overlay.width = VIDEO_WIDTH;
+    overlay.height = VIDEO_HEIGHT;
+    gcanvas.width = VIDEO_WIDTH;
+    gcanvas.height = VIDEO_HEIGHT;
+
+    const ctx = overlay.getContext('2d');
+    const gctx = gcanvas.getContext('2d');
+
+    const imgFingerMouth = new Image();
+    const imgPointing = new Image();
+    imgFingerMouth.src = 'image_finger_mouth.jpg';
+    imgPointing.src = 'image_pointing.jpg';
+
+    let gesture_history = [];
+    let last_stable_gesture = null;
+    let gesture_hold_frames = 0;
+
+    let camera = null;
+    let running = false;
+
+    const hands = new Hands({
+      locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+      }
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.7
+    });
+
+    hands.onResults(onResults);
+
+    function isFingerInMouth(landmarks) {
+      if (!landmarks || landmarks.length === 0) return false;
+      const tip = landmarks[8]; // index fingertip
+      if (!tip) return false;
+      if (tip.x > ZONE.x1 && tip.x < ZONE.x2 && tip.y > ZONE.y1 && tip.y < ZONE.y2) {
+        return true;
+      }
+      return false;
+    }
+
+    function isPointingGesture(landmarks) {
+      if (!landmarks || landmarks.length === 0) return false;
+
+      const idx_tip = landmarks[8], idx_pip = landmarks[6];
+      const mid_tip = landmarks[12], mid_pip = landmarks[10];
+      const ring_tip = landmarks[16], ring_pip = landmarks[14];
+      const pinky_tip = landmarks[20], pinky_pip = landmarks[18];
+      const thumb_tip = landmarks[4];
+
+
+      const index_extended = idx_tip.y < idx_pip.y; 
+      const middle_curled = mid_tip.y > (mid_pip.y - 0.05);
+      const ring_curled = ring_tip.y > (ring_pip.y - 0.05);
+      const pinky_curled = pinky_tip.y > (pinky_pip.y - 0.05);
+
+      if (index_extended && middle_curled && ring_curled && pinky_curled) {
+        return true;
+      }
+      return false;
+    }
+
+    function smooth_gesture(gesture) {
+      gesture_history.push(gesture);
+      if (gesture_history.length > HISTORY_SIZE) gesture_history.shift();
+
+      const countSame = gesture_history.filter(g => g === gesture).length;
+      const threshold = Math.ceil(HISTORY_SIZE * 0.6);
+
+      if (gesture !== null && gesture !== undefined && countSame > threshold) {
+        gesture_hold_frames += 1;
+        if (gesture_hold_frames >= MIN_HOLD_FRAMES) {
+          last_stable_gesture = gesture;
+        }
+      } else {
+        gesture_hold_frames = Math.max(0, gesture_hold_frames - 1);
+        if ((gesture === null || gesture === undefined) && gesture_hold_frames === 0) {
+          const noneCount = gesture_history.filter(g => g === null).length;
+          if (noneCount > HISTORY_SIZE * 0.7) {
+            last_stable_gesture = null;
+          }
+        }
+      }
+
+      return last_stable_gesture;
+    }
+
+    function drawDetectionZone() {
+      ctx.save();
+      ctx.clearRect(0,0,overlay.width, overlay.height);
+
+      const x1 = ZONE.x1 * overlay.width;
+      const y1 = ZONE.y1 * overlay.height;
+      const x2 = ZONE.x2 * overlay.width;
+      const y2 = ZONE.y2 * overlay.height;
+      ctx.fillStyle = 'rgba(255,200,0,0.15)';
+      ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+
+      ctx.strokeStyle = 'rgb(255,200,0)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+      ctx.font = '16px sans-serif';
+      ctx.fillStyle = 'rgb(255,200,0)';
+      ctx.fillText('Finger-in-mouth zone', x1 + 6, Math.max(20, y1 - 8));
+      ctx.restore();
+    }
+
+    function drawStatus(detected_gesture) {
+      const text = detected_gesture ? `Detected: ${detected_gesture}` : 'No gesture';
+      ctx.save();
+      ctx.font = '18px sans-serif';
+      ctx.fillStyle = detected_gesture ? 'rgba(0,255,150,0.95)' : 'rgba(200,200,200,0.9)';
+      ctx.fillText(text, 10, 24);
+
+      if (detected_gesture) {
+        const progress = Math.min(gesture_hold_frames / MIN_HOLD_FRAMES, 1.0);
+        const barW = 220;
+        const barH = 12;
+        const x = 10; const y = 34;
+        ctx.strokeStyle = 'rgba(150,150,150,0.9)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x, y, barW, barH);
+        if (progress > 0) {
+          ctx.fillStyle = progress >= 1.0 ? 'rgba(0,200,100,0.9)' : 'rgba(0,150,200,0.9)';
+          ctx.fillRect(x, y, barW * progress, barH);
+        }
+        ctx.fillStyle = 'white';
+        ctx.font = '12px sans-serif';
+        ctx.fillText('Stability', x + barW + 8, y + barH - 1);
+      }
+
+      ctx.restore();
+    }
+
+    function drawTipCircle(landmarks) {
+      if (!landmarks || landmarks.length === 0) return;
+      const tip = landmarks[8];
+      const tx = tip.x * overlay.width;
+      const ty = tip.y * overlay.height;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,255,255,0.9)';
+      ctx.fill();
+    }
+
+    function updateGestureDisplay(stableGesture) {
+      gctx.clearRect(0,0,gcanvas.width,gcanvas.height);
+      if (stableGesture === 'finger_in_mouth' && imgFingerMouth.complete) {
+        drawCoverImage(gctx, imgFingerMouth, gcanvas.width, gcanvas.height);
+      } else if (stableGesture === 'pointing' && imgPointing.complete) {
+        drawCoverImage(gctx, imgPointing, gcanvas.width, gcanvas.height);
+      } else {
+        gctx.fillStyle = '#000';
+        gctx.fillRect(0,0,gcanvas.width,gcanvas.height);
+        gctx.fillStyle = '#fff';
+        gctx.font = '24px sans-serif';
+        gctx.textAlign = 'center';
+        gctx.fillText('No gesture detected', gcanvas.width/2, gcanvas.height/2 - 10);
+        gctx.font = '16px sans-serif';
+        gctx.fillStyle = '#bbb';
+        gctx.fillText('Waiting for gesture...', gcanvas.width/2, gcanvas.height/2 + 20);
+      }
+    }
+
+    function drawCoverImage(ctx, img, w, h) {
+      const imgRatio = img.width / img.height;
+      const canvasRatio = w / h;
+      let drawW, drawH, offsetX, offsetY;
+      if (imgRatio > canvasRatio) {
+        drawH = h;
+        drawW = img.width * (h / img.height);
+        offsetX = (w - drawW) / 2;
+        offsetY = 0;
+      } else {
+        drawW = w;
+        drawH = img.height * (w / img.width);
+        offsetX = 0;
+        offsetY = (h - drawH) / 2;
+      }
+      ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+    }
+
+    function onResults(results) {
+      drawDetectionZone();
+
+      ctx.save();
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        for (const landmarks of results.multiHandLandmarks) {
+          drawConnectors(ctx, landmarks, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 2});
+          drawLandmarks(ctx, landmarks, {color: '#FF00FF', lineWidth: 1, radius: 2});
+          drawTipCircle(landmarks);
+
+          let detected = null;
+          if (isFingerInMouth(landmarks)) {
+            detected = 'finger_in_mouth';
+          } else if (isPointingGesture(landmarks)) {
+            detected = 'pointing';
+          }
+          const stable = smooth_gesture(detected);
+          drawStatus(detected);
+          updateGestureDisplay(stable);
+        }
+      } else {
+        const stable = smooth_gesture(null);
+        drawStatus(null);
+        updateGestureDisplay(stable);
+      }
+      ctx.restore();
+
+      statusEl.textContent = running ? 'Running' : 'Stopped';
+    }
+
+    async function start() {
+      if (running) return;
+      btnStart.disabled = true;
+      statusEl.textContent = 'Starting camera...';
+
+      camera = new Camera(videoElement, {
+        onFrame: async () => {
+          await hands.send({image: videoElement});
+        },
+        width: VIDEO_WIDTH,
+        height: VIDEO_HEIGHT
+      });
+      await camera.start();
+      running = true;
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      statusEl.textContent = 'Camera started';
+    }
+
+    function stop() {
+      if (!running) return;
+      camera.stop();
+      running = false;
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+      statusEl.textContent = 'Stopped';
+    }
+
+    btnStart.addEventListener('click', start);
+    btnStop.addEventListener('click', stop);
+
+    updateGestureDisplay(null);
+    statusEl.textContent = 'Ready — press Start';
+
+    // Optional: auto-start
+    // start();
+
+    window.addEventListener('beforeunload', () => {
+      try { if (camera) camera.stop(); } catch (e) {}
+    });
+
+  })();
+  </script>
+</body>
+</html>
